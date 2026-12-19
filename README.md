@@ -25,7 +25,7 @@ Paste code, and the Sensei breaks it into functions, then explains each one, est
 | 🧩 **Function by function** | Tree-sitter parses the code into functions, so each gets its own review card, linked to its lines in the editor. |
 | 🥷 **Language experts** | A LangGraph agent routes each function to an expert prompt for its language: Python, JavaScript/TypeScript, C/C++, Java or C#, with a generic fallback. |
 | 📋 **Structured reviews** | Each review has a plain-English explanation, a Big-O estimate, a 1–10 quality score, and a list of issues with severity, line number and suggested fix. |
-| 🔍 **Linter context** | For Python, flake8 runs first and its findings are passed to the AI. |
+| 🔍 **Linter context** | For Python, flake8 checks the whole file first, and each function's review gets the findings in its lines. |
 | 💬 **Chat with the Sensei** | Ask follow-up questions about the code you're reviewing. |
 | 👍 **Feedback loop** | Upvote or downvote explanations. Votes are stored per code snippet to build a dataset of good and bad explanations. |
 | ✍️ **Monaco editor** | The same editor as VS Code, with syntax highlighting for every supported language. |
@@ -34,9 +34,10 @@ Paste code, and the Sensei breaks it into functions, then explains each one, est
 
 ```
 code ─► tree-sitter splits it into functions
+     ─► linter checks the whole file (Python: flake8)
           │
-          ▼  for each function
-     guardrail ─► linter (Python: flake8) ─► route by language
+          ▼  for each function, up to 4 at once
+     guardrail ─► route by language
                                                ├─ Python expert
                                                ├─ JS/TS expert
                                                ├─ C/C++ expert
@@ -63,9 +64,11 @@ client/              React app, runs on :5173
   src/components/    editor, Sensei panel, chat
 server/              FastAPI app, runs on :8000
   ai_agent.py        the LangGraph review pipeline
+  llm.py             shared Gemini client
   experts/           language-specific expert prompts
   parser_engine.py   tree-sitter function extraction
   chat_agent.py      follow-up chat
+  tests/             pytest suite (no API key needed)
 ```
 
 ## 🛠️ Run it locally
@@ -87,6 +90,27 @@ cd client
 npm install
 npm run dev                # http://localhost:5173
 ```
+
+### Configuration
+
+| Variable | Where | Default |
+| --- | --- | --- |
+| `GOOGLE_API_KEY` | `server/.env` | required |
+| `GEMINI_MODEL` | `server/.env` | `gemini-2.5-flash` |
+| `CORS_ORIGINS` | `server/.env` | `http://localhost:5173,http://localhost:3000` |
+| `MAX_CONCURRENT_REVIEWS` | `server/.env` | `4` |
+| `MAX_FUNCTIONS_PER_REQUEST` | `server/.env` | `30` |
+| `CODE_SENSEI_DB` | `server/.env` | `server/training_data.db` |
+| `VITE_API_URL` | `client/.env` | `http://localhost:8000` |
+
+### Tests
+
+```sh
+cd server && pip install -r requirements-dev.txt && python -m pytest tests
+cd client && npm run lint && npm run build
+```
+
+CI runs both on every push and pull request.
 
 ## 📜 History
 

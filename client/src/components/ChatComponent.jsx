@@ -5,7 +5,6 @@ import ReactMarkdown from "react-markdown";
 
 const ChatComponent = ({ codeContext, language, messages, setMessages }) => {
   const [input, setInput] = useState("");
-  //   const [messages, setMessages] = useState([]);
   const [loading, setLoading] = useState(false);
   const messagesEndRef = useRef(null);
 
@@ -14,21 +13,30 @@ const ChatComponent = ({ codeContext, language, messages, setMessages }) => {
   }, [messages]);
 
   const handleSend = async () => {
-    if (!input.trim() || loading) return;
+    const text = input.trim();
+    if (!text || loading) return;
 
-    const userMsg = { role: "user", content: input };
-    setMessages((prev) => [...prev, userMsg]);
+    // Earlier error replies are shown but never sent back as history.
+    const history = messages
+      .filter((msg) => !msg.isError)
+      .map(({ role, content }) => ({ role, content }));
+    setMessages((prev) => [...prev, { role: "user", content: text }]);
     setInput("");
     setLoading(true);
 
     try {
-      const result = await sendChat(input, codeContext, language, messages);
+      const result = await sendChat(text, codeContext, language, history);
       const botMsg = { role: "assistant", content: result.response };
       setMessages((prev) => [...prev, botMsg]);
     } catch (error) {
+      const detail = error.response?.data?.detail;
       setMessages((prev) => [
         ...prev,
-        { role: "assistant", content: "Error: Could not connect to Sensei." },
+        {
+          role: "assistant",
+          content: `Error: ${typeof detail === "string" ? detail : "Could not connect to Sensei."}`,
+          isError: true,
+        },
       ]);
     } finally {
       setLoading(false);
@@ -81,20 +89,16 @@ const ChatComponent = ({ codeContext, language, messages, setMessages }) => {
               {/* MARKDOWN RENDERER */}
               <ReactMarkdown
                 components={{
-                  code({ node, inline, className, children, ...props }) {
-                    return !inline ? (
-                      <div className="bg-black/50 rounded-md p-2 my-2 overflow-x-auto border border-gray-700 font-mono text-xs text-yellow-300">
-                        {children}
-                      </div>
-                    ) : (
-                      <code
-                        className="bg-black/30 px-1 py-0.5 rounded font-mono text-xs text-yellow-200"
-                        {...props}
-                      >
-                        {children}
-                      </code>
-                    );
-                  },
+                  pre: ({ children }) => (
+                    <pre className="bg-black/50 rounded-md p-2 my-2 overflow-x-auto border border-gray-700 font-mono text-xs text-yellow-300 [&>code]:bg-transparent [&>code]:p-0 [&>code]:text-inherit">
+                      {children}
+                    </pre>
+                  ),
+                  code: ({ children }) => (
+                    <code className="bg-black/30 px-1 py-0.5 rounded font-mono text-xs text-yellow-200">
+                      {children}
+                    </code>
+                  ),
                   p: ({ children }) => (
                     <p className="mb-2 last:mb-0 leading-relaxed">{children}</p>
                   ),
