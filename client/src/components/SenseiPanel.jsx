@@ -12,7 +12,7 @@ import {
   MessageSquare,
   FileText,
 } from "lucide-react";
-import { motion, AnimatePresence } from "framer-motion";
+import { motion as Motion, AnimatePresence } from "framer-motion";
 import { sendFeedback } from "../services/api";
 import ChatComponent from "./ChatComponent";
 
@@ -58,6 +58,26 @@ const FeedbackButtons = ({ item, explanation }) => {
   );
 };
 
+// --- SUB-COMPONENT: A FUNCTION WHOSE REVIEW FAILED ---
+const FailedCard = ({ item, onHoverBlock }) => (
+  <div
+    className="mb-4 bg-red-500/5 rounded-xl border border-red-500/20 p-4"
+    onMouseEnter={() => onHoverBlock(item.meta)}
+    onMouseLeave={() => onHoverBlock(null)}
+  >
+    <div className="font-mono text-red-300 font-bold text-sm">
+      {item.meta.function_name}()
+    </div>
+    <div className="text-xs text-gray-500 mt-0.5">
+      Lines {item.meta.start_line}-{item.meta.end_line}
+    </div>
+    <p className="text-xs text-red-300/80 mt-3 flex items-center gap-2">
+      <ShieldAlert className="w-4 h-4 shrink-0" />
+      Review failed: {item.error?.message ?? "unknown error"}
+    </p>
+  </div>
+);
+
 // --- SUB-COMPONENT: ANALYSIS CARD WITH TABS ---
 const AnalysisCard = ({ item, index, onHoverBlock, language }) => {
   const [isExpanded, setIsExpanded] = useState(true);
@@ -68,10 +88,10 @@ const AnalysisCard = ({ item, index, onHoverBlock, language }) => {
 
   const report = item.analysis;
 
-  if (!report) return null;
+  if (!report) return <FailedCard item={item} onHoverBlock={onHoverBlock} />;
 
   return (
-    <motion.div
+    <Motion.div
       initial={{ opacity: 0, y: 20 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ delay: index * 0.1 }}
@@ -85,12 +105,12 @@ const AnalysisCard = ({ item, index, onHoverBlock, language }) => {
         className="bg-gray-800 p-4 border-b border-gray-700/50 flex justify-between items-center cursor-pointer select-none group"
       >
         <div className="flex items-center gap-3">
-          <motion.div
+          <Motion.div
             animate={{ rotate: isExpanded ? 90 : 0 }}
             transition={{ duration: 0.2 }}
           >
             <ChevronRight className="w-4 h-4 text-gray-500 group-hover:text-blue-400 transition-colors" />
-          </motion.div>
+          </Motion.div>
           <div>
             <div className="font-mono text-blue-400 font-bold text-sm group-hover:text-blue-300 transition-colors">
               {item.meta.function_name}()
@@ -116,7 +136,7 @@ const AnalysisCard = ({ item, index, onHoverBlock, language }) => {
       {/* BODY */}
       <AnimatePresence initial={false}>
         {isExpanded && (
-          <motion.div
+          <Motion.div
             initial={{ height: 0, opacity: 0 }}
             animate={{ height: "auto", opacity: 1 }}
             exit={{ height: 0, opacity: 0 }}
@@ -226,10 +246,10 @@ const AnalysisCard = ({ item, index, onHoverBlock, language }) => {
                 />
               )}
             </div>
-          </motion.div>
+          </Motion.div>
         )}
       </AnimatePresence>
-    </motion.div>
+    </Motion.div>
   );
 };
 
@@ -264,7 +284,7 @@ const SenseiPanel = ({ analysis, loading, error, onHoverBlock, language }) => {
           Code Sensei is Ready
         </h3>
         <p className="text-sm mt-2 max-w-xs mx-auto">
-          Paste code and hit "Analyze" to detect bad logic.
+          Paste code and hit "Run Analysis" to detect bad logic.
         </p>
       </div>
     );
@@ -279,7 +299,7 @@ const SenseiPanel = ({ analysis, loading, error, onHoverBlock, language }) => {
 
       {analysis.results.map((item, index) => (
         <AnalysisCard
-          key={index}
+          key={`${item.meta.start_line}-${item.meta.function_name}`}
           item={item}
           index={index}
           onHoverBlock={onHoverBlock}

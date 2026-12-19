@@ -13,6 +13,15 @@ const DEFAULT_CODE = `def find_duplicate(nums):
                 return nums[i]
     return -1`;
 
+// FastAPI sends `detail` as a string, or as a list of validation errors.
+const describeError = (err) => {
+  const detail = err.response?.data?.detail;
+  if (typeof detail === "string") return detail;
+  if (Array.isArray(detail)) return detail.map((d) => d.msg).join("; ");
+  if (err.response) return `Server error (${err.response.status}).`;
+  return "Failed to connect to backend. Is FastAPI running?";
+};
+
 function App() {
   const [code, setCode] = useState(DEFAULT_CODE);
   const [language, setLanguage] = useState("python");
@@ -20,7 +29,7 @@ function App() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
 
-  // NEW: Track which block is currently being hovered/focused
+  // The function block currently hovered in the Sensei panel.
   const [activeBlock, setActiveBlock] = useState(null);
 
   const handleAnalyze = async () => {
@@ -33,13 +42,7 @@ function App() {
       const result = await analyzeCode(code, language);
       setAnalysis(result);
     } catch (err) {
-      // FIX: Check if the backend sent a specific error message (like 400 Bad Request)
-      if (err.response && err.response.data && err.response.data.detail) {
-        setError(err.response.data.detail);
-      } else {
-        // Only show this if we truly can't reach the server
-        setError("Failed to connect to backend. Is FastAPI running?");
-      }
+      setError(describeError(err));
     } finally {
       setLoading(false);
     }
