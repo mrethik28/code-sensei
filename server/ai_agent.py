@@ -10,33 +10,40 @@ from experts import (
     js_expert,
     python_expert,
 )
-from linter_engine import run_python_linter
+from parser_engine import normalize_language
 from shared_state import AgentState
+
+MIN_CODE_LENGTH = 5
+
+EXPERTS = {
+    "python_expert": python_expert,
+    "cpp_expert": cpp_expert,
+    "js_expert": js_expert,
+    "java_expert": java_expert,
+    "csharp_expert": csharp_expert,
+    "generic_expert": generic_expert,
+}
+
+# Canonical language key (see parser_engine.LANGUAGE_ALIASES) -> expert node.
+EXPERT_FOR_LANGUAGE = {
+    "python": "python_expert",
+    "cpp": "cpp_expert",
+    "javascript": "js_expert",
+    "typescript": "js_expert",
+    "java": "java_expert",
+    "csharp": "csharp_expert",
+}
 
 
 def guardrail_node(state: AgentState):
-    """Simple check before routing to expensive experts."""
+    """Cheap check before routing to the LLM experts."""
     code = state["code"]
-    if not code or len(code.strip()) < 5:  # noqa: PLR2004
+    if not code or len(code.strip()) < MIN_CODE_LENGTH:
         return {"error": "Input is too short or empty."}
     return {"error": None}
 
 
-def linter_node(state: AgentState):
-    code = state["code"]
-    lang = state["language"].lower()
-
-    errors = []
-    if lang == "python":
-        errors = run_python_linter(code)
-
-    # We can add C++/Java linters here later
-
-    return {"linter_errors": errors}
-
-
-# --- 2. ROUTER LOGIC ---
-def route_language(  # noqa: PLR0911
+def route_language(
     state: AgentState,
 ) -> Literal[
     "python_expert",
@@ -49,78 +56,47 @@ def route_language(  # noqa: PLR0911
 ]:
     if state.get("error"):
         return "end"
-
-    lang = state["language"].lower()
-
-    # Mapping
-    if lang == "python":
-        return "python_expert"
-    if lang in ["cpp", "c++", "c"]:
-        return "cpp_expert"
-    if lang in ["javascript", "js", "typescript", "ts"]:
-        return "js_expert"
-    if lang == "java":
-        return "java_expert"
-    if lang in ["c#", "csharp"]:
-        return "csharp_expert"
-
-    return "generic_expert"
+    language = normalize_language(state["language"])
+    return EXPERT_FOR_LANGUAGE.get(language or "", "generic_expert")  # type: ignore[return-value]
 
 
 workflow = StateGraph(AgentState)
-
-
 workflow.add_node("guardrail", guardrail_node)
-workflow.add_node("linter", linter_node)
-workflow.add_node("python_expert", python_expert)
-workflow.add_node("cpp_expert", cpp_expert)
-workflow.add_node("js_expert", js_expert)
-workflow.add_node("java_expert", java_expert)
-workflow.add_node("csharp_expert", csharp_expert)
-workflow.add_node("generic_expert", generic_expert)
+for name, expert in EXPERTS.items():
+    workflow.add_node(name, expert)
+    workflow.add_edge(name, END)
 
 workflow.set_entry_point("guardrail")
-workflow.add_edge("guardrail", "linter")
-
-
 workflow.add_conditional_edges(
-    "linter",
+    "guardrail",
     route_language,
-    {
-        "python_expert": "python_expert",
-        "cpp_expert": "cpp_expert",
-        "js_expert": "js_expert",
-        "java_expert": "java_expert",
-        "csharp_expert": "csharp_expert",
-        "generic_expert": "generic_expert",
-        "end": END,
-    },
+    {**{name: name for name in EXPERTS}, "end": END},
 )
-
-for node in [
-    "python_expert",
-    "cpp_expert",
-    "js_expert",
-    "java_expert",
-    "csharp_expert",
-    "generic_expert",
-]:
-    workflow.add_edge(node, END)
 
 graph = workflow.compile()
 
 
-def run_agent(code: str, language: str, function_name: str) -> dict:
-    initial_state = {
+def run_agent(  # noqa: PLR0913
+    code: str,
+    language: str,
+    function_name: str,
+    *,
+    context: str = "",
+    start_line: int = 1,
+    linter_errors: list[str] | None = None,
+) -> dict:
+    initial_state: AgentState = {
         "code": code,
+        "context": context,
         "language": language,
         "function_name": function_name,
+        "start_line": start_line,
         "analysis": None,
         "error": None,
-        "linter_errors": None,
+        "linter_errors": linter_errors or [],
     }
 
-    result = graph.invoke(initial_state)  # type: ignore #noqa:PGH003
+    result = graph.invoke(initial_state)
 
     if result.get("error"):
         raise ValueError(result["error"])

@@ -5,20 +5,50 @@ import tree_sitter_cpp
 import tree_sitter_java
 import tree_sitter_javascript
 import tree_sitter_python
-from tree_sitter import Language, Parser
+from tree_sitter import Language, Node, Parser
+
+# Every spelling of a language the client or an API caller may send, mapped to
+# one canonical key. The parser and the expert router both use these keys.
+LANGUAGE_ALIASES = {
+    "python": "python",
+    "py": "python",
+    "javascript": "javascript",
+    "js": "javascript",
+    "typescript": "typescript",
+    "ts": "typescript",
+    "cpp": "cpp",
+    "c++": "cpp",
+    "c": "cpp",
+    "java": "java",
+    "csharp": "csharp",
+    "c#": "csharp",
+    "cs": "csharp",
+}
+
+# Share of ERROR nodes above which the code is assumed to be another language.
+MAX_SYNTAX_ERROR_RATE = 0.05
+
+# JS function expressions are only reviewed when bound to a name
+# (`const f = () => ...`); inline callbacks stay part of their enclosing function.
+JS_EXPRESSION_TYPES = {"arrow_function", "function_expression", "function"}
+
+
+def normalize_language(lang_name: str) -> str | None:
+    """Return the canonical key for a language name, or None if it is unknown."""
+    return LANGUAGE_ALIASES.get(lang_name.strip().lower())
 
 
 class LanguageStrategy:
     def __init__(self, lang_module, function_node_types):
         self.language = Language(lang_module.language())
-        self.function_node_types = function_node_types
+        self.function_node_types = set(function_node_types)
 
 
 STRATEGIES = {
     "python": LanguageStrategy(tree_sitter_python, ["function_definition"]),
     "javascript": LanguageStrategy(
         tree_sitter_javascript,
-        ["function_declaration", "arrow_function", "method_definition"],
+        ["function_declaration", "method_definition", *JS_EXPRESSION_TYPES],
     ),
     "cpp": LanguageStrategy(tree_sitter_cpp, ["function_definition"]),
     "java": LanguageStrategy(
@@ -32,135 +62,96 @@ STRATEGIES = {
 }
 
 
+class UnsupportedSyntaxError(ValueError):
+    """The code does not parse as the language it was submitted as."""
+
+
 class TreeSitterParser:
     def __init__(self):
         self.parser = Parser()
 
     def extract_functions(self, code: str, lang_name: str = "python"):
-        # 1. Setup
-        key = lang_name.lower().replace("#", "sharp").replace("++", "cpp")
-        strategy = STRATEGIES.get(key)
+        """
+        Split code into functions.
+
+        Returns an empty list when the language has no grammar here, so the
+        caller can review the code as one block.
+        """
+        strategy = STRATEGIES.get(normalize_language(lang_name) or "")
         if not strategy:
-            print(
-                f"⚠️ Warning: Language '{lang_name}' not supported. Defaulting to Python.",
-            )
-            strategy = STRATEGIES["python"]
+            return []
 
         self.parser.language = strategy.language
-        tree = self.parser.parse(bytes(code, "utf8"))
+        tree = self.parser.parse(code.encode("utf8"))
         root_node = tree.root_node
 
-        # 2. Validation
         self._check_syntax_validity(root_node, lang_name)
 
-        # 3. GLOBAL SCAN: Build Symbol Table (Name -> Node)
-        # We look for classes, structs, or globals defined at the root level
-        global_symbols = self._build_global_symbol_table(root_node, code)
+        global_symbols = self._build_global_symbol_table(root_node)
+        lines = code.split("\n")
 
-        functions: list[dict[str, Any]] = []
-
-        # 4. Recursive Walk (Passing the symbol table down)
-        self._find_functions_recursive(
-            root_node,
-            code,
-            functions,
-            strategy.function_node_types,
-            global_symbols,
-        )
-
+        functions: list[dict[str, Any]] = [
+            self._process_node(node, lines, global_symbols)
+            for node in self._walk(root_node)
+            if node.type in strategy.function_node_types
+            and self._is_reviewable(node)
+        ]
         return functions
 
-    def _build_global_symbol_table(self, root_node, code):  # noqa: ARG002
-        """Scans top-level definitions to find dependencies (Classes, Structs, Globals)."""
+    @staticmethod
+    def _walk(node: Node):
+        """Yield every node of the subtree in document order."""
+        stack = [node]
+        while stack:
+            current = stack.pop()
+            yield current
+            stack.extend(reversed(current.children))
+
+    def _is_reviewable(self, node: Node) -> bool:
+        if node.type in JS_EXPRESSION_TYPES:
+            return node.parent is not None and node.parent.type == "variable_declarator"
+        return True
+
+    def _build_global_symbol_table(self, root_node: Node):
+        """Map the names of top-level definitions (classes, globals, imports) to their nodes."""
         symbols = {}
         for child in root_node.children:
             name = self._get_name(child)
-            if name and name != "anonymous":
+            if name:
                 symbols[name] = child
         return symbols
 
-    def _find_functions_recursive(
-        self,
-        node,
-        code,
-        functions,
-        target_types,
-        global_symbols,
-    ):
-        if node.type in target_types:
-            functions.append(self._process_node(node, code, global_symbols))
-
-        for child in node.children:
-            self._find_functions_recursive(
-                child,
-                code,
-                functions,
-                target_types,
-                global_symbols,
-            )
-
-    def _process_node(self, node, full_code: str, global_symbols: dict):
+    def _process_node(self, node: Node, lines: list[str], global_symbols: dict):
         start_line = node.start_point[0] + 1
         end_line = node.end_point[0] + 1
-
-        lines = full_code.split("\n")
-        function_source = "\n".join(lines[start_line - 1 : end_line])
-
-        # --- STATIC ANALYSIS: CONTEXT EXTRACTION ---
-        context_block = self._extract_dependencies(node, full_code, global_symbols)
-
-        # If context exists, prepend it to the code sent to AI
-        if context_block:
-            final_code_payload = f"{context_block}\n\n{function_source}"
-        else:
-            final_code_payload = function_source
-
-        # Body for hashing
-        body_node = node.child_by_field_name("body")
-        body_text = body_node.text.decode("utf8") if body_node else ""
+        # Reviewed JS expressions are reported with their declaration line.
+        if node.type in JS_EXPRESSION_TYPES and node.parent and node.parent.parent:
+            start_line = node.parent.parent.start_point[0] + 1
 
         return {
-            "name": self._get_name(node),
+            "name": self._get_name(node) or "anonymous",
             "start_line": start_line,
             "end_line": end_line,
-            "code": final_code_payload,  # AI gets Context + Function
-            "body_only": body_text,
+            "code": "\n".join(lines[start_line - 1 : end_line]),
+            "context": self._extract_dependencies(node, lines, global_symbols),
         }
 
-    def _extract_dependencies(self, function_node, full_code, global_symbols):
-        """Finds identifiers used inside the function that match global definitions."""
-        used_identifiers = set()
+    def _extract_dependencies(self, function_node: Node, lines, global_symbols):
+        """Summarize the top-level definitions this function refers to."""
         function_name = self._get_name(function_node)
+        used_identifiers = {
+            n.text.decode("utf8")
+            for n in self._walk(function_node)
+            if n.type in {"identifier", "type_identifier"} and n.text
+        }
+        used_identifiers.discard(function_name)
 
-        # Walk the function body to find usages
-        cursor = function_node.walk()
-
-        # Helper to traverse entire subtree
-        visited_children = False
-        while True:
-            # Tree-sitter types for names: 'identifier', 'type_identifier', 'field_identifier'
-            if cursor.node.type in ["identifier", "type_identifier"]:
-                name = cursor.node.text.decode("utf8")
-                if name != function_name:  # Don't match self-recursion
-                    used_identifiers.add(name)
-
-            if (
-                not visited_children and cursor.goto_first_child()
-            ) or cursor.goto_next_sibling():
-                visited_children = False
-            elif cursor.goto_parent():
-                visited_children = True
-            else:
-                break
-
-        # Match Usages to Definitions
-        context_snippets = []
-        for identifier in used_identifiers:
-            if identifier in global_symbols:
-                def_node = global_symbols[identifier]
-                skeleton = self._create_skeleton(def_node, full_code)
-                context_snippets.append(skeleton)
-
+        context_snippets = [
+            self._create_skeleton(global_symbols[identifier], lines)
+            for identifier in sorted(used_identifiers)
+            if identifier in global_symbols
+            and global_symbols[identifier] is not function_node
+        ]
         if not context_snippets:
             return ""
 
@@ -169,57 +160,58 @@ class TreeSitterParser:
             + "\n".join(context_snippets)
         )
 
-    def _create_skeleton(self, node, full_code):
-        """
-        Creates a token-efficient summary.
+    def _create_skeleton(self, node: Node, lines: list[str]):
+        """Return a token-efficient summary, e.g. 'class User { ... }'."""
+        header = lines[node.start_point[0]].strip()
+        if node.start_point[0] == node.end_point[0]:
+            return header
+        if header.endswith("{"):
+            return f"{header} ... }}"
+        return f"{header} ..."
 
-        e.g., 'class User { ... }' instead of the whole class.
-        """
-        lines = full_code.split("\n")
-        start_line = node.start_point[0]
+    def _get_name(self, node: Node) -> str | None:
+        # JS: `const f = () => ...` takes its name from the declarator.
+        if node.type in JS_EXPRESSION_TYPES:
+            parent = node.parent
+            if parent is not None and parent.type == "variable_declarator":
+                node = parent
 
-        # Heuristic: Grab the signature line
-        header = lines[start_line].strip()
-
-        # Check if it's a block-based structure (Class/Struct)
-        if "{" in header or ":" in header:
-            return f"{header} ... (Implementation hidden for brevity) }}"
-
-        return f"{header} ... (Summary)"
-
-    def _get_name(self, node):
         name_node = node.child_by_field_name("name")
-        if not name_node:
-            name_node = node.child_by_field_name("declarator")
-        return name_node.text.decode("utf8") if name_node else "anonymous"
+        if name_node is None:
+            name_node = self._find_declarator_name(node)
+        if name_node is None or not name_node.text:
+            return None
+        return name_node.text.decode("utf8")
 
-    def _check_syntax_validity(self, root_node, lang_name):
+    @staticmethod
+    def _find_declarator_name(node: Node) -> Node | None:
+        """C/C++: dig through pointer/reference declarators to the function's name."""
+        declarator = node.child_by_field_name("declarator")
+        if declarator is None:
+            return None
+        for candidate in TreeSitterParser._walk(declarator):
+            if candidate.type == "function_declarator":
+                return candidate.child_by_field_name("declarator")
+        # Not a function (e.g. `int x = 5;`): follow declarators down to the name.
+        while (inner := declarator.child_by_field_name("declarator")) is not None:
+            declarator = inner
+        return declarator
+
+    def _check_syntax_validity(self, root_node: Node, lang_name: str):
         total_nodes = 0
         error_nodes = 0
-        cursor = root_node.walk()
-        visited_children = False
-        while True:
+        for node in self._walk(root_node):
             total_nodes += 1
-            if cursor.node.type == "ERROR":
+            if node.type == "ERROR":
                 error_nodes += 1
-            if (
-                not visited_children and cursor.goto_first_child()
-            ) or cursor.goto_next_sibling():
-                visited_children = False
-            elif cursor.goto_parent():
-                visited_children = True
-            else:
-                break
-        if total_nodes > 0 and (error_nodes / total_nodes) > 0.05:  # noqa: PLR2004
+        if total_nodes and error_nodes / total_nodes > MAX_SYNTAX_ERROR_RATE:
             msg = f"High syntax error rate. Are you sure this is {lang_name}?"
-            raise ValueError(
-                msg,
-            )
+            raise UnsupportedSyntaxError(msg)
 
 
 def get_parser():
     """
-    Creates a new parser instance for each request.
+    Create a new parser instance for each request.
 
     This prevents race conditions where Request A changes the language
     while Request B is parsing.

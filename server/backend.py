@@ -1,46 +1,85 @@
+import asyncio
 import hashlib
+import logging
+import os
 import re
 from contextlib import asynccontextmanager
-from sqlite3 import Connection
+from sqlite3 import Connection, DatabaseError
 from typing import Annotated
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 
+import chat_agent
 from ai_agent import run_agent
-from chat_agent import CodeSenseiChat
 from database import create_table, get_db
-from parser_engine import TreeSitterParser, get_parser
+from linter_engine import findings_in_range, lint_file
+from parser_engine import (
+    TreeSitterParser,
+    UnsupportedSyntaxError,
+    get_parser,
+    normalize_language,
+)
 from schemas import ChatRequest, CodeRequest, FeedbackRequest
+
+logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
+logger = logging.getLogger("code_sensei")
+
+# Each function is one LLM call: cap how many run at once and per request.
+MAX_CONCURRENT_REVIEWS = int(os.getenv("MAX_CONCURRENT_REVIEWS", "4"))
+MAX_FUNCTIONS_PER_REQUEST = int(os.getenv("MAX_FUNCTIONS_PER_REQUEST", "30"))
+
+CORS_ORIGINS = os.getenv(
+    "CORS_ORIGINS",
+    "http://localhost:5173,http://localhost:3000",
+).split(",")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):  # noqa: ARG001
-    # Startup: Create DB Tables
     create_table()
     yield
-    # Shutdown: Clean up if necessary
-
-
-def get_chat_agent():
-    return CodeSenseiChat()
 
 
 app = FastAPI(title="Code Sensei API", lifespan=lifespan)
 
-
-origins = [
-    "http://localhost:5173",
-    "http://localhost:3000",
-]
-
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=origins,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=[origin.strip() for origin in CORS_ORIGINS if origin.strip()],
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"],
 )
+
+
+async def review_function(
+    func: dict,
+    language: str,
+    lint_messages: list[str],
+    semaphore: asyncio.Semaphore,
+) -> dict:
+    meta = {
+        "function_name": func["name"],
+        "start_line": func["start_line"],
+        "end_line": func["end_line"],
+        "code": func["code"],
+    }
+    async with semaphore:
+        logger.info("Analyzing function %s (%s)", func["name"], language)
+        try:
+            analysis = await run_in_threadpool(
+                run_agent,
+                func["code"],
+                language,
+                func["name"],
+                context=func.get("context", ""),
+                start_line=func["start_line"],
+                linter_errors=lint_messages,
+            )
+        except Exception as e:
+            logger.exception("AI analysis failed for %s", func["name"])
+            return {"meta": meta, "error": {"message": str(e)}}
+    return {"meta": meta, "analysis": analysis}
 
 
 @app.post("/analyze")
@@ -48,57 +87,52 @@ async def analyze_code(
     request: CodeRequest,
     parser: Annotated[TreeSitterParser, Depends(get_parser)],
 ):
-    """Analyzes code with Language Mismatch Detection."""
+    """Split the code into functions and review each one."""
     raw_code = request.code
     if not raw_code.strip():
-        raise HTTPException(status_code=400, detail="Code cannot be empty")
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Code cannot be empty")
 
-    results = []
-
-    # Step A: Parse Code with Safety Check
     try:
-        functions = parser.extract_functions(raw_code, lang_name=request.language)
-
-    # Catch the Language Mismatch specifically
-    except ValueError as e:
-        raise HTTPException(status_code=500, detail=str(e)) from e
-
-    except Exception as e:
-        # Unexpected parser crashes
-        raise HTTPException(status_code=500, detail=f"Parser Error: {e!s}") from e
+        functions = await run_in_threadpool(
+            parser.extract_functions, raw_code, request.language
+        )
+    except UnsupportedSyntaxError as e:
+        raise HTTPException(422, str(e)) from e
 
     if not functions:
         functions = [
             {
                 "name": "Main Script",
                 "code": raw_code,
+                "context": "",
                 "start_line": 1,
                 "end_line": len(raw_code.splitlines()),
             },
         ]
 
-    # Step B: Analyze each block
-    for func in functions:
-        print(f"🤖 Analyzing function: {func['name']} ({request.language})...")
+    if len(functions) > MAX_FUNCTIONS_PER_REQUEST:
+        raise HTTPException(
+            422,
+            f"Found {len(functions)} functions; the limit is "
+            f"{MAX_FUNCTIONS_PER_REQUEST} per request. Submit a smaller file.",
+        )
 
-        try:
-            analysis = run_agent(func["code"], request.language, func["name"])
+    findings = await run_in_threadpool(
+        lint_file, raw_code, normalize_language(request.language)
+    )
 
-            full_report = {
-                "meta": {
-                    "function_name": func["name"],
-                    "start_line": func["start_line"],
-                    "end_line": func["end_line"],
-                    "code": func["code"],
-                },
-                "analysis": analysis,
-            }
-            results.append(full_report)
-
-        except Exception as e:  # noqa: BLE001
-            print(f"⚠️ AI Analysis failed for {func['name']}: {e}")
-            results.append({"meta": func, "error": {"message": str(e)}})
-
+    semaphore = asyncio.Semaphore(MAX_CONCURRENT_REVIEWS)
+    results = await asyncio.gather(
+        *(
+            review_function(
+                func,
+                request.language,
+                findings_in_range(findings, func["start_line"], func["end_line"]),
+                semaphore,
+            )
+            for func in functions
+        ),
+    )
     return {"results": results}
 
 
@@ -108,46 +142,45 @@ def health_check():
         "status": "active",
         "parser": "tree-sitter-polyglot",
         "agent": "langgraph-multi-expert",
-        "version": "v1.0.0",
+        "version": "v1.1.0",
     }
 
 
 @app.post("/feedback")
-async def collect_feedback(
+def collect_feedback(
     feedback: FeedbackRequest,
     conn: Annotated[Connection, Depends(get_db)],
 ):
-    cursor = conn.cursor()
     normalized_code = re.sub(r"\s+", "", feedback.code)
     code_hash = hashlib.sha256(normalized_code.encode("utf-8")).hexdigest()
-    vote_col = "upvotes" if feedback.rating > 0 else "downvotes"
+    # Column name comes from this fixed mapping, never from user input.
+    vote_col = {1: "upvotes", -1: "downvotes"}[feedback.rating]
 
+    query = f"""
+        INSERT INTO feedback_loops
+        (code_hash, function_name, code_snippet, ai_explanation, {vote_col})
+        VALUES (?, ?, ?, ?, 1)
+        ON CONFLICT(code_hash, ai_explanation)
+        DO UPDATE SET
+            {vote_col} = {vote_col} + 1,
+            last_updated = CURRENT_TIMESTAMP
+    """  # noqa: S608
     try:
-        query = f"""
-            INSERT INTO feedback_loops
-            (code_hash, function_name, code_snippet, ai_explanation, {vote_col})
-            VALUES (?, ?, ?, ?, 1)
-            ON CONFLICT(code_hash, ai_explanation)
-            DO UPDATE SET
-                {vote_col} = {vote_col} + 1,
-                last_updated = CURRENT_TIMESTAMP
-        """  # noqa: S608
-        cursor.execute(
+        conn.execute(
             query,
             (code_hash, feedback.function_name, feedback.code, feedback.explanation),
         )
         conn.commit()
-    except Exception as e:
-        print(f"DB Error: {e}")
-        raise HTTPException(status_code=500, detail="Failed to save feedback") from e
-    else:
-        return {"status": "success", "message": "Signal aggregated successfully"}
+    except DatabaseError as e:
+        logger.exception("Failed to save feedback")
+        raise HTTPException(
+            status.HTTP_500_INTERNAL_SERVER_ERROR, "Failed to save feedback"
+        ) from e
+    return {"status": "success", "message": "Signal aggregated successfully"}
 
 
 @app.post("/chat")
-async def chat_with_sensei(
-    request: ChatRequest, chat_agent: Annotated[CodeSenseiChat, Depends(get_chat_agent)]
-):
+def chat_with_sensei(request: ChatRequest):
     try:
         response_text = chat_agent.chat(
             user_message=request.message,
@@ -155,7 +188,9 @@ async def chat_with_sensei(
             language=request.language,
             history=request.history,
         )
-        return {"response": response_text}
     except Exception as e:
-        print(f"Chat Error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Chat failed")
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY, "The Sensei could not answer. Try again."
+        ) from e
+    return {"response": response_text}

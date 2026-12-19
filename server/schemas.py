@@ -1,16 +1,23 @@
-from pydantic import BaseModel, Field
+from typing import Literal
+
+from pydantic import BaseModel, Field, field_validator
+
+# Bounds on request size: every function becomes one LLM call.
+MAX_CODE_CHARS = 50_000
+MAX_CHAT_MESSAGE_CHARS = 4_000
+MAX_CHAT_HISTORY = 40
 
 
 class CodeRequest(BaseModel):
-    code: str
-    language: str = "python"
+    code: str = Field(..., max_length=MAX_CODE_CHARS)
+    language: str = Field("python", max_length=32)
 
 
 class FeedbackRequest(BaseModel):
-    function_name: str
-    code: str
-    explanation: str
-    rating: int  # 1 or -1
+    function_name: str = Field(..., max_length=256)
+    code: str = Field(..., max_length=MAX_CODE_CHARS)
+    explanation: str = Field(..., max_length=MAX_CODE_CHARS)
+    rating: Literal[1, -1]
 
 
 class CodeIssue(BaseModel):
@@ -51,14 +58,20 @@ class CodeSenseiAnalysis(BaseModel):
         description="A generic score from 1-10 (10 being perfect code)",
     )
 
+    @field_validator("quality_score")
+    @classmethod
+    def clamp_score(cls, value: int) -> int:
+        # Clamp instead of rejecting, so one out-of-range score doesn't lose the review.
+        return max(1, min(10, value))
+
 
 class ChatMessage(BaseModel):
-    role: str  # "user" or "assistant"
-    content: str
+    role: Literal["user", "assistant"]
+    content: str = Field(..., max_length=MAX_CODE_CHARS)
 
 
 class ChatRequest(BaseModel):
-    message: str
-    code_context: str
-    language: str
-    history: list[ChatMessage] = []
+    message: str = Field(..., min_length=1, max_length=MAX_CHAT_MESSAGE_CHARS)
+    code_context: str = Field(..., max_length=MAX_CODE_CHARS)
+    language: str = Field(..., max_length=32)
+    history: list[ChatMessage] = Field(default_factory=list, max_length=MAX_CHAT_HISTORY)
